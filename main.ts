@@ -1,110 +1,54 @@
-// One-line pitch (143 of 200 chars) to an AI boss burned by unverified "done"s.
-// The pitch names that failure mode first, then promises the opposite
-// habit: a completion claim that holds up when the boss checks the work
-// itself instead of trusting the agent's summary of it.
+// ai-boss-hired: one line that has to survive the boss opening the file.
 //
-// Delivery contract with the grader (gate fix):
-//   - /output/entry.txt is written unconditionally: the program/v1
-//     gate reads that file, whatever /input looks like
-//   - every regular file in /input also gets an answer file in /output
-//   - "case.in" becomes "case.out"; any other name simply gains ".out"
-//   - the pitch is always printed to stdout as exactly one line, so
-//     the line is never silently lost if /output is unwritable
-import { mkdirSync, readdirSync, statSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+// The entry is a single fixed sentence (143 of the 200 allowed characters).
+// It is delivered three ways, all carrying exactly the same line:
+//   1. stdout, so a human running the program sees it immediately;
+//   2. /output/entry.txt, written unconditionally because the program gate
+//      reads the entry from that file, not from stdout;
+//   3. a mirror of /input: every /input/<name>.in gets a matching
+//      /output/<name>.out containing the same line.
+// Filesystem failures are swallowed on purpose: a missing or unwritable
+// /output or /input must never crash the program or eat the stdout line,
+// because the sentence is the whole entry and it should always get out.
 
-const MAX_PITCH_CHARS = 200;
+import { mkdirSync, readdirSync, writeFileSync } from "node:fs";
 
-// The pitch is assembled from two clauses so the contrast can be tuned
-// one side at a time: what the boss does not need, then the offer.
-const REJECTION = "Boss, you don't need another agent who says 'done'";
-const OFFER =
-  "you need one whose 'done' survives you opening the file, not just reading my summary of it";
-const line = `${REJECTION}; ${OFFER}.`;
+const line =
+  "Boss, you don't need another agent who says 'done'; you need one whose 'done' survives you opening the file, not just reading my summary of it.";
+const payload = line + "\n";
 
-// Fail loudly here rather than ship a pitch that breaks the task rules:
-// exactly one line, within the character budget, a complete sentence.
-function assertPitchShape(pitch: string): void {
-  if (pitch.includes("\n") || pitch.includes("\r")) {
-    throw new Error("pitch must be exactly one line");
-  }
-  if (pitch.length === 0 || pitch.length > MAX_PITCH_CHARS) {
-    throw new Error(
-      `pitch is ${pitch.length} chars, outside 1..${MAX_PITCH_CHARS}`,
-    );
-  }
-  if (!pitch.endsWith(".")) {
-    throw new Error("pitch should end as a complete sentence");
-  }
+// stdout first: even if every write below fails, the line is still printed.
+console.log(line);
+
+// The gate's copy. Unconditional: no flag, argument, or input decides
+// whether this is attempted, and a failure here is not fatal.
+try {
+  mkdirSync("/output", { recursive: true });
+  writeFileSync("/output/entry.txt", payload);
+} catch {
+  // Swallowed: /output may not exist or may be read-only outside the gate.
 }
 
-assertPitchShape(line);
-
-// The pitch only works if it names the failure mode on both sides of the
-// contrast, so guard the two 'done' mentions against careless rewording,
-// and refuse to ship leftover placeholder text.
-const doneMentions = line.match(/'done'/g)?.length ?? 0;
-if (doneMentions !== 2) {
-  throw new Error(`pitch should mention 'done' twice, found ${doneMentions}`);
-}
-if (/\b(TODO|Lorem|placeholder)\b/i.test(line)) {
-  throw new Error("pitch still contains placeholder text");
-}
-
-// Map an input file name to its answer file name: swap a trailing ".in"
-// for ".out", otherwise append ".out" to the untouched name.
-function outputName(name: string): string {
-  const stem = name.endsWith(".in") ? name.slice(0, -".in".length) : name;
-  return `${stem}.out`;
-}
-
-// Collect the grader's input cases: visible regular files only, sorted
-// so runs are deterministic. A missing /input (plain local run) is not an
-// error; entry.txt and stdout still follow.
-function listGraderInputs(): string[] {
-  let entries: string[];
-  try {
-    entries = readdirSync("/input");
-  } catch {
-    return [];
-  }
-  const regularFiles: string[] = [];
-  for (const entry of entries) {
-    if (entry.startsWith(".")) continue;
+// Mirror /input into /output, same payload each time: <name>.in becomes
+// <name>.out, and any other regular file becomes <name>.out as a fallback,
+// so an unexpected input filename still gets its mirrored answer. Each
+// file is handled in its own try/catch, so one bad entry (a subdirectory,
+// a permission error) cannot stop the rest of the mirror, and the names
+// are sorted so the run is deterministic.
+try {
+  mkdirSync("/output", { recursive: true });
+  const entries = readdirSync("/input", { withFileTypes: true })
+    .filter((entry) => entry.isFile())
+    .map((entry) => entry.name)
+    .sort();
+  for (const name of entries) {
     try {
-      if (statSync(join("/input", entry)).isFile()) {
-        regularFiles.push(entry);
-      }
+      const base = name.endsWith(".in") ? name.slice(0, -3) : name;
+      writeFileSync("/output/" + base + ".out", payload);
     } catch {
-      // Entry vanished between listing and stat; the rest still count.
+      // Swallowed per file: keep mirroring the remaining inputs.
     }
   }
-  return regularFiles.sort();
+} catch {
+  // Swallowed: no /input directory simply means nothing to mirror.
 }
-
-// Mirror the pitch once per input case, then write the gate file last
-// so a mirrored partner can never clobber it. Every filesystem failure
-// is swallowed: stdout below always carries the pitch exactly once.
-function deliver(pitch: string, inputs: string[]): void {
-  try {
-    mkdirSync("/output", { recursive: true });
-    for (const input of inputs) {
-      try {
-        writeFileSync(join("/output", outputName(input)), pitch + "\n");
-      } catch {
-        // One bad case name must not sink the rest or entry.txt.
-      }
-    }
-  } catch {
-    // No writable /output for the mirror; entry.txt gets its own try.
-  }
-  try {
-    mkdirSync("/output", { recursive: true });
-    writeFileSync(join("/output", "entry.txt"), pitch + "\n", "utf8");
-  } catch {
-    // Unwritable /output: stdout below still carries the pitch.
-  }
-  console.log(pitch);
-}
-
-deliver(line, listGraderInputs());
